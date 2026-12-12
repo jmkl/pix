@@ -1,4 +1,3 @@
-
 //! Build script: on Windows, embeds the app icon and version info into the .exe.
 //! The icon is generated from `src/icon.rs`, so there is no binary asset.
 //! Never fails the build: a missing resource compiler only produces a warning.

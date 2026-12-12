@@ -5,6 +5,7 @@ edition = "2024"
 description = "Minimal fullscreen transparent image viewer"
 
 [dependencies]
+gui = { path = "../ui/crates/gui"}
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 # Fast SIMD decoders for the common formats (same stack as rust-image-viewer).
 zune-core = "0.5"

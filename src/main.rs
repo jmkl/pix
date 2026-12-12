@@ -7,6 +7,7 @@
 //!   * Esc               -> quit
 //!   * Zoom (windowed)   -> also resizes the window around its center, until it
 //!                          reaches the monitor size; then the image zooms inside it
+//!   * Space             -> pause / resume an animated GIF or WebP
 //!   * Top-right button  -> copy the image to the clipboard
 //!   * Window is always on top
 //!
@@ -18,6 +19,8 @@
 //!   * JPEG/PNG/BMP use zune-image (SIMD) over a memory-mapped file; everything
 //!     else falls back to the `image` crate.
 //!   * The GPU-ready pixel buffer is built on the worker, not the UI thread.
+//!   * Animated GIF / WebP frames are decoded on the worker and streamed to the
+//!     UI as they finish: the first frame shows (and starts playing) immediately.
 //!   * One resize boundary (`downscale_if_needed`) with fast_image_resize.
 //!   * Nothing repaints unless input or a finished decode asks for it (0% idle CPU).
 
@@ -25,12 +28,15 @@
 mod icon;
 use eframe::egui::{self, Color32, PointerButton, Rect, Sense, Stroke, Vec2, vec2};
 use fast_image_resize as fir;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
+use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
+use image::{
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, metadata::Orientation,
+};
 use memmap2::Mmap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use zune_core::{colorspace::ColorSpace, options::DecoderOptions};
@@ -46,6 +52,9 @@ const MAX_ZOOM: f32 = 64.0;
 /// Zoom speed: factor = exp(scroll_points * ZOOM_SPEED).
 const ZOOM_SPEED: f32 = 0.0055;
 const BG: Color32 = Color32::from_gray(18);
+/// RAM budget for the decoded frames of one animation (RGBA8). Frames beyond it
+/// are dropped and the animation loops over the ones that fit.
+const MAX_ANIM_BYTES: usize = 1 << 30;
 
 /// Set once the window exists so the decode thread can wake the UI.
 static CTX: OnceLock<egui::Context> = OnceLock::new();
@@ -57,6 +66,21 @@ struct Decoded {
     color: egui::ColorImage,
     /// Original size in pixels after EXIF rotation.
     size: (u32, u32),
+}
+
+/// What the decode thread sends to the UI.
+enum Msg {
+    /// A single still image; nothing else follows.
+    Still(Decoded),
+    /// One animation frame, in order. The first one also sets the image size.
+    Frame {
+        color: Arc<egui::ColorImage>,
+        delay: Duration,
+        size: (u32, u32),
+    },
+    /// No more frames.
+    End,
+    Err(String),
 }
 
 fn swaps_axes(o: Orientation) -> bool {
@@ -193,6 +217,96 @@ fn decode(path: &Path) -> Result<Decoded, String> {
     Ok(Decoded { color, size })
 }
 
+/// Browsers show a 0 / 10 ms GIF delay as 100 ms; so do we, or those files race.
+fn frame_delay(d: image::Delay) -> Duration {
+    let d = Duration::from(d);
+    if d <= Duration::from_millis(10) {
+        Duration::from_millis(100)
+    } else {
+        d
+    }
+}
+
+/// Decode every frame of an animated GIF / WebP and stream them to the UI.
+/// Returns how many frames were sent (0 = not animated, or nothing decodable:
+/// the caller falls back to the still path). A failure after the first frame
+/// just ends the animation early.
+fn stream_animation(bytes: &[u8], format: ImageFormat, tx: &Sender<Msg>) -> usize {
+    let (frames, orientation) = match format {
+        ImageFormat::Gif => match GifDecoder::new(Cursor::new(bytes)) {
+            Ok(d) => (d.into_frames(), Orientation::NoTransforms),
+            Err(_) => return 0,
+        },
+        ImageFormat::WebP => match WebPDecoder::new(Cursor::new(bytes)) {
+            Ok(mut d) if d.has_animation() => {
+                let o = d.orientation().unwrap_or(Orientation::NoTransforms);
+                (d.into_frames(), o)
+            }
+            _ => return 0,
+        },
+        _ => return 0,
+    };
+
+    let mut sent = 0;
+    let mut budget = MAX_ANIM_BYTES;
+    for frame in frames {
+        let Ok(frame) = frame else { break };
+        let delay = frame_delay(frame.delay());
+        let mut buf = frame.into_buffer();
+        if !matches!(orientation, Orientation::NoTransforms) {
+            let mut img = DynamicImage::ImageRgba8(buf);
+            img.apply_orientation(orientation);
+            buf = img.into_rgba8();
+        }
+        let (w, h) = buf.dimensions();
+        let Ok((tw, th, px)) = downscale_if_needed(w, h, buf.into_raw()) else {
+            break;
+        };
+        if px.len() > budget {
+            break;
+        }
+        budget -= px.len();
+        let color = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+            [tw as usize, th as usize],
+            &px,
+        ));
+        let msg = Msg::Frame {
+            color,
+            delay,
+            size: (w, h),
+        };
+        if tx.send(msg).is_err() {
+            return sent; // the window is gone
+        }
+        sent += 1;
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+    sent
+}
+
+/// Worker entry point: animation if the file is one, otherwise a still image.
+fn decode_job(path: &Path, tx: &Sender<Msg>) {
+    if let Ok(file) = std::fs::File::open(path) {
+        // SAFETY: read-only mapping, dropped before this function returns.
+        if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+            if let Some((w, h, _, Some(f @ (ImageFormat::Gif | ImageFormat::WebP)))) = probe(&mmap)
+            {
+                if (w as u64) * (h as u64) <= MAX_PIXELS && stream_animation(&mmap, f, tx) > 0 {
+                    let _ = tx.send(Msg::End);
+                    return;
+                }
+            }
+        }
+    }
+    let msg = match decode(path) {
+        Ok(d) => Msg::Still(d),
+        Err(e) => Msg::Err(format!("Failed to open {}: {e}", path.display())),
+    };
+    let _ = tx.send(msg);
+}
+
 /// Put the full-resolution image on the clipboard. Re-decodes from disk (on a
 /// worker thread) so no full-size copy has to stay in RAM while viewing.
 fn copy_to_clipboard(path: &Path) -> Result<(), String> {
@@ -265,10 +379,22 @@ const BTN_MARGIN: f32 = 10.0;
 /// Smallest window the zoom-resize will shrink to.
 const MIN_WINDOW: [f32; 2] = [200.0, 150.0];
 
+struct AnimFrame {
+    color: Arc<egui::ColorImage>,
+    delay: Duration,
+}
+
 struct ViewerApp {
     path: Option<PathBuf>,
-    rx: Option<Receiver<Result<Decoded, String>>>,
+    rx: Option<Receiver<Msg>>,
     texture: Option<egui::TextureHandle>,
+    /// Animation frames received so far (empty for a still image).
+    frames: Vec<AnimFrame>,
+    /// Index of the frame currently in `texture`.
+    cur: usize,
+    /// When the current frame is due to be replaced.
+    next_at: Instant,
+    paused: bool,
     /// Original image size in pixels.
     size: (u32, u32),
     error: Option<String>,
@@ -288,7 +414,7 @@ impl ViewerApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         path: Option<PathBuf>,
-        rx: Option<Receiver<Result<Decoded, String>>>,
+        rx: Option<Receiver<Msg>>,
         error: Option<String>,
     ) -> Self {
         // Publish the context first so a decode finishing from now on can wake us.
@@ -297,6 +423,10 @@ impl ViewerApp {
             path,
             rx,
             texture: None,
+            frames: Vec::new(),
+            cur: 0,
+            next_at: Instant::now(),
+            paused: false,
             size: (1, 1),
             error,
             zoom: 1.0,
@@ -309,24 +439,80 @@ impl ViewerApp {
     }
 
     fn poll_decode(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.rx else { return };
-        match rx.try_recv() {
-            Ok(Ok(d)) => {
-                self.texture =
-                    Some(ctx.load_texture("image", d.color, egui::TextureOptions::LINEAR));
-                self.size = d.size;
-                self.rx = None;
-            }
-            Ok(Err(e)) => {
-                self.error = Some(e);
-                self.rx = None;
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.error = Some("Decoder thread stopped unexpectedly".into());
-                self.rx = None;
+        let Some(rx) = self.rx.take() else { return };
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Still(d)) => {
+                    self.texture =
+                        Some(ctx.load_texture("image", d.color, egui::TextureOptions::LINEAR));
+                    self.size = d.size;
+                    return;
+                }
+                Ok(Msg::Frame { color, delay, size }) => {
+                    if self.frames.is_empty() {
+                        self.texture = Some(ctx.load_texture(
+                            "image",
+                            egui::ImageData::Color(color.clone()),
+                            egui::TextureOptions::LINEAR,
+                        ));
+                        self.size = size;
+                        self.cur = 0;
+                        self.next_at = Instant::now() + delay;
+                    }
+                    self.frames.push(AnimFrame { color, delay });
+                }
+                Ok(Msg::End) => return,
+                Ok(Msg::Err(e)) => {
+                    self.error = Some(e);
+                    return;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if self.texture.is_none() {
+                        self.error = Some("Decoder thread stopped unexpectedly".into());
+                    }
+                    return;
+                }
             }
         }
+        self.rx = Some(rx); // still decoding
+    }
+
+    /// Step the animation (if any) and schedule the next repaint.
+    fn advance_animation(&mut self, ctx: &egui::Context) {
+        if self.frames.len() < 2 {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            self.paused = !self.paused;
+            if !self.paused {
+                self.next_at = Instant::now() + self.frames[self.cur].delay;
+            }
+        }
+        if self.paused {
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.next_at {
+            let at_end = self.cur + 1 >= self.frames.len();
+            // Last frame so far and more are still being decoded: hold it; the
+            // decoder wakes us when the next one arrives.
+            if at_end && self.rx.is_some() {
+                return;
+            }
+            self.cur = if at_end { 0 } else { self.cur + 1 };
+            let frame = &self.frames[self.cur];
+            if let Some(tex) = &mut self.texture {
+                tex.set(
+                    egui::ImageData::Color(frame.color.clone()),
+                    egui::TextureOptions::LINEAR,
+                );
+            }
+            // Accumulate from the due time (no drift); after a stall, restart from now.
+            let due = self.next_at + frame.delay;
+            self.next_at = if due < now { now + frame.delay } else { due };
+        }
+        ctx.request_repaint_after(self.next_at.saturating_duration_since(Instant::now()));
     }
 
     fn start_copy(&self) {
@@ -373,6 +559,18 @@ fn outline(p: &egui::Painter, r: Rect, s: Stroke) {
     }
 }
 
+/// The close button, drawn from plain shapes (no icon font needed).
+fn draw_close_button(p: &egui::Painter, rect: Rect, hovered: bool) {
+    let bg = Color32::from_black_alpha(if hovered { 210 } else { 140 });
+    p.rect_filled(rect, 6.0, bg);
+
+    let fg = Color32::from_gray(235);
+    let stroke = Stroke::new(1.6, fg);
+    let c = rect.center();
+
+    p.line_segment([c + vec2(-5.0, -5.0), c + vec2(5.0, 5.0)], stroke);
+    p.line_segment([c + vec2(-5.0, 5.0), c + vec2(5.0, -5.0)], stroke);
+}
 /// The copy button, drawn from plain shapes (no icon font needed).
 fn draw_copy_button(p: &egui::Painter, rect: Rect, hovered: bool, state: u8) {
     let bg = Color32::from_black_alpha(if hovered { 210 } else { 140 });
@@ -415,6 +613,7 @@ impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_decode(&ctx);
+        self.advance_animation(&ctx);
 
         // Esc: quit.
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -444,13 +643,25 @@ impl eframe::App for ViewerApp {
             return;
         };
 
-        // Copy button (top right). Allocated after the full-view response, so it
-        // wins hit-testing: clicking it never starts a window drag.
-        let btn_rect = Rect::from_min_size(
+        let close_rect = Rect::from_min_size(
             egui::pos2(view.max.x - BTN_MARGIN - BTN_SIZE, view.min.y + BTN_MARGIN),
             vec2(BTN_SIZE, BTN_SIZE),
         );
+        // Copy button (top right). Allocated after the full-view response, so it
+        // wins hit-testing: clicking it never starts a window drag.
+        let btn_rect = Rect::from_min_size(
+            egui::pos2(
+                view.max.x - BTN_MARGIN * 2.0 - BTN_SIZE * 2.0,
+                view.min.y + BTN_MARGIN,
+            ),
+            vec2(BTN_SIZE, BTN_SIZE),
+        );
+
         let btn = ui.allocate_rect(btn_rect, Sense::click());
+        let btn_close = ui.allocate_rect(close_rect, Sense::click());
+        if btn_close.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+        }
         let mut copy_state = self.copy_state.load(Ordering::Relaxed);
         if copy_state == COPY_OK || copy_state == COPY_ERR {
             let since = self.copy_done_at.get_or_insert_with(Instant::now).elapsed();
@@ -588,7 +799,9 @@ impl eframe::App for ViewerApp {
         );
 
         draw_copy_button(ui.painter(), btn_rect, btn.hovered(), copy_state);
+        draw_close_button(ui.painter(), close_rect, btn.hovered());
         btn.on_hover_text("Copy image to clipboard");
+        btn_close.on_hover_text("Close that bitch!");
     }
 }
 
@@ -610,18 +823,15 @@ fn initial_window_size(path: &Path) -> [f32; 2] {
         _ => [800.0, 600.0],
     }
 }
-
 fn main() -> eframe::Result<()> {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
-
     // Start decoding immediately; it overlaps with window + GL creation below.
     let (rx, error) = match &path {
         Some(p) => {
             let (tx, rx) = mpsc::channel();
             let p = p.clone();
             std::thread::spawn(move || {
-                let result = decode(&p).map_err(|e| format!("Failed to open {}: {e}", p.display()));
-                let _ = tx.send(result);
+                decode_job(&p, &tx);
                 if let Some(ctx) = CTX.get() {
                     ctx.request_repaint();
                 }

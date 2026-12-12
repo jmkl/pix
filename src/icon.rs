@@ -1,4 +1,3 @@
-
 //! Procedural app icon, shared by the window (runtime) and `build.rs` (the
 //! .exe icon), so there is a single source of truth and no binary asset.
 //! Only depends on `std`.
@@ -45,7 +44,11 @@ fn hex(c: u32) -> [f32; 3] {
 }
 
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 /// Color at a point in unit space (0..1, y down), or `None` if transparent.
