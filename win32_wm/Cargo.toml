@@ -1,0 +1,10 @@
+[package]
+name = "win32_wm"
+version = "0.1.0"
+edition = "2021"
+# `unsafe extern "system" { ... }` blocks need Rust 1.82+.
+rust-version = "1.82"
+description = "Win32 window manager: hand-declared FFI only (no windows/winapi crates) + a safe wrapper API"
+
+[dependencies]
+# intentionally empty: all Win32 bindings live in src/sys.rs
